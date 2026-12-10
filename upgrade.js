@@ -148,8 +148,52 @@
       }).format(new Date());
     } catch (_) {
       const d = new Date(Date.now() + new Date().getTimezoneOffset() * 60000 + 19800000);
-      todayStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; } const [ty, tm, td] = todayStr.split("-").map(Number); const [sy, sm, sd] = CFG.startDate.split("-").map(Number); const elapsed = Math.floor((Date.UTC(ty, tm - 1, td) - Date.UTC(sy, sm - 1, sd)) / 86400000); return { currentDay: elapsed < 0 ? 1 : Math.min(CFG.totalDays, elapsed + 1), daysLeft: elapsed < 0 ? CFG.totalDays : Math.max(0, CFG.totalDays - elapsed), isEnded: elapsed >= CFG.totalDays }; }  function fixTextSweep(dayLabel) { const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let n; while ((n = w.nextNode())) { const p = n.parentElement; if (!p \vert{}\vert{} p.tagName === "SCRIPT" \vert{}\vert{} p.tagName === "STYLE") continue; const o = n.nodeValue; const u = o .replace(/DAY\s*\d+\s*\/\s*\d+/gi, dayLabel) .replace(/30-DAY/g, "60-DAY") .replace(/30\s*Din/gi, "60 Din") .replace(/₹\s*35,000/g, "₹70,000") .replace(/\b35,000\b/g, "70,000") .replace(/[\u20B9₹]\s*1\+/g, "₹10+") .replace(/(?:Rs\.?\vert{}INR)\s*1\+/gi, "₹10+") .replace(/[\u20B9₹]\s*1(?=\s*(?:bhej\vert{}support\vert{}se\vert{}ka\vert{}mein\vert{}wala\vert{}tier\vert{}minimum\vert{}min))/gi, "₹10"); if (u !== o) n.nodeValue = u; } document.querySelectorAll("button").forEach((b) => { if (/Support\s*₹.*Claim/i.test(b.textContent) && !b.classList.contains("cb-glow-cta")) { b.classList.add("cb-glow-cta"); } }); }  function openQRModal() { const img = findQRImg(); const src = img && img.src ? img.src : `https://api.qrserver.com/v1/create-qr-code/?size=420x420&data=${encodeURIComponent(CFG.sygilUrl)}`;
-    let m = document.getElementById("cb-v10-qr-modal");
+            todayStr = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    }
+    const [ty, tm, td] = todayStr.split("-").map(Number);
+    const [sy, sm, sd] = CFG.startDate.split("-").map(Number);
+    const elapsed = Math.floor((Date.UTC(ty, tm - 1, td) - Date.UTC(sy, sm - 1, sd)) / 86400000);
+    return {
+      currentDay: elapsed < 0 ? 1 : Math.min(CFG.totalDays, elapsed + 1),
+      daysLeft: elapsed < 0 ? CFG.totalDays : Math.max(0, CFG.totalDays - elapsed),
+      isEnded: elapsed >= CFG.totalDays
+    };
+  }
+
+  function fixTextSweep(dayLabel) {
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = w.nextNode())) {
+      const p = n.parentElement;
+      if (!p || p.tagName === "SCRIPT" || p.tagName === "STYLE") continue;
+      const o = n.nodeValue;
+      const u = o
+        .replace(/DAY\s*\d+\s*\/\s*\d+/gi, dayLabel)
+        .replace(/30-DAY/g, "60-DAY")
+        .replace(/30\s*Din/gi, "60 Din")
+        .replace(/₹\s*35,000/g, "₹70,000")
+        .replace(/\b35,000\b/g, "70,000")
+        .replace(/[\u20B9₹]\s*1\+/g, "₹10+")
+        .replace(/(?:Rs\.?|INR)\s*1\+/gi, "₹10+")
+        .replace(/[\u20B9₹]\s*1(?=\s*(?:bhej|support|se|ka|mein|wala|tier|minimum|min))/gi, "₹10");
+      if (u !== o) n.nodeValue = u;
+    }
+    document.querySelectorAll("button").forEach((b) => {
+      if (/Support\s*₹.*Claim/i.test(b.textContent) && !b.classList.contains("cb-glow-cta")) {
+        b.classList.add("cb-glow-cta");
+      }
+    });
+  }
+
+  function openQRModal() {
+    const img = findQRImg();
+    const src = img && img.src
+      ? img.src
+      : "https://api.qrserver.com/v1/create-qr-code/?size=420x420&data=" + encodeURIComponent(CFG.sygilUrl);
+    
+                                                                                                                                                                                                                                                                                              
+                                                                                                                                                                                                                                                                                        }`;
+   let m = document.getElementById("cb-v10-qr-modal");
     if (!m) {
       m = document.createElement("div");
       m.id = "cb-v10-qr-modal";
