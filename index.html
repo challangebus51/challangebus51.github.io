@@ -199,5 +199,859 @@ fetch('data.json?v='+Date.now()).then(r=>r.json()).then(d=>{
   const lg=document.getElementById('logList');(d.daily_logs||[]).forEach(l=>{lg.innerHTML+=`<div class="row" style="display:block"><b style="color:#00f5d4">Day ${l.day}:</b> <span style="color:#cbd5e1">${esc(l.text)}</span></div>`})
 }).catch(()=>{});
 </script>
+
+<script>
+(function () {
+  "use strict";
+
+  const CFG = {
+    startDate: "2026-12-10", // Challenge start date (YYYY-MM-DD in IST)
+    totalDays: 60,
+    goal: 70000,
+    minSupport: 10,
+    sygilUrl: "https://sygil.app/challangebus51",
+    upiHandle: "@challangebus51",
+    liveJsonUrl: "" // Optional: agar baad mein Google Sheet JSON URL lagana ho toh yahan daalein
+  };
+
+  let SELECTED_AMT = 10;
+  let VERIFIED_LIST = [];
+  let DISPLAY_LIST = [];
+  let isSyncing = false;
+  let syncQueued = false;
+  let isDownloadingQR = false;
+
+  const ua = navigator.userAgent || "";
+  const isMetaWebView = /Instagram|FBAN|FBAV/i.test(ua);
+  const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+  const inr = (n) => Math.round(Number(n) || 0).toLocaleString("en-IN");
+  const esc = (s) => String(s).replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+
+  // Bug 34: Safe Storage Wrapper (Never crashes in Incognito or restricted WebViews)
+  const memFallback = {};
+  const store = {
+    get(k) { try { return window.localStorage.getItem(k); } catch (_) { return memFallback[k] || null; } },
+    set(k, v) { memFallback[k] = v; try { window.localStorage.setItem(k, v); } catch (_) {} },
+    del(k) { delete memFallback[k]; try { window.localStorage.removeItem(k); } catch (_) {} }
+  };
+
+  // Bug 45: Universal Copy Helper (Clipboard API + legacy textarea fallback)
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => legacyCopy(text));
+    } else {
+      legacyCopy(text);
+    }
+  }
+  function legacyCopy(text) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    } catch (_) {}
+  }
+
+  // Bug 16: Sanitize string amounts like "₹500" or "1,000"
+  function parseAmount(val) {
+    if (typeof val === "number") return Number.isFinite(val) ? val : 0;
+    const cleaned = String(val || "").replace(/[^0-9.]/g, "");
+    const num = parseFloat(cleaned);
+    return Number.isFinite(num) ? num : 0;
+  }
+
+  // Bug 17 & 35: Normalize @handle, username, or full Instagram URL
+  function normalizeHandle(raw) {
+    if (!raw) return "";
+    let s = String(raw).trim();
+    const urlMatch = s.match(/instagram\.com\/([a-zA-Z0-9._]+)/i);
+    if (urlMatch && urlMatch[1]) s = urlMatch[1];
+    s = s.replace(/^@+/, "").replace(/[^a-zA-Z0-9._]/g, "").toLowerCase();
+    return s ? "@" + s.slice(0, 30) : "";
+  }
+
+  // Bug 31 & 33: Strict HTTPS Instagram URL allowlist
+  function safeInstaLink(link, cleanUser) {
+    const raw = String(link || "").trim();
+    if (/^https:\/\/(www\.)?instagram\.com\/[a-zA-Z0-9._]+\/?$/i.test(raw)) return raw;
+    return `https://instagram.com/${cleanUser}`;
+  }
+
+  // Exact section card finder
+  function findSectionCard(el) {
+    if (!el) return null;
+    if (el.closest && el.closest(".card")) return el.closest(".card");
+    let curr = el.parentElement;
+    let best = null;
+    while (curr && curr !== document.body && curr !== document.documentElement) {
+      const st = window.getComputedStyle(curr);
+      const hasBg = st.backgroundColor && st.backgroundColor !== "rgba(0, 0, 0, 0)" && st.backgroundColor !== "transparent";
+      const hasBorder = st.borderRadius && parseFloat(st.borderRadius) >= 10;
+      if (hasBg && hasBorder && curr.offsetHeight >= 75 && curr.offsetHeight <= 1500) {
+        best = curr;
+        if (curr.querySelector("h2, h3")) return curr;
+      }
+      curr = curr.parentElement;
+    }
+    return best;
+  }
+
+  // Bug 8: Safe-Area Toast Notification
+  function showToast(msg) {
+    let t = document.getElementById("cb-toast");
+    if (!t) {
+      t = document.createElement("div");
+      t.id = "cb-toast";
+      t.setAttribute("role", "status");
+      t.style.cssText = "position:fixed;bottom:calc(78px + env(safe-area-inset-bottom, 0px));left:50%;transform:translateX(-50%);background:#0c2631;border:1px solid #18e6c1;color:#fff;padding:10px 15px;border-radius:12px;font-size:12.5px;font-weight:700;z-index:10002;box-shadow:0 10px 28px rgba(0,0,0,0.6);max-width:92%;text-align:center;transition:opacity 0.25s;pointer-events:none;";
+      document.body.appendChild(t);
+    }
+    t.textContent = msg;
+    t.style.opacity = "1";
+    clearTimeout(t._timer);
+    t._timer = setTimeout(() => { t.style.opacity = "0"; }, 3400);
+  }
+
+  // Bug 21, 22, 23, 24, 25: Exact Asia/Kolkata (IST) 60-Day Calculator
+  function getISTDayStats() {
+    let todayStr;
+    try {
+      todayStr = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Kolkata",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit"
+      }).format(new Date());
+    } catch (_) {
+      const now = new Date();
+      const ist = new Date(now.getTime() + now.getTimezoneOffset() * 60000 + 5.5 * 3600000);
+      todayStr = `${ist.getFullYear()}-${String(ist.getMonth() + 1).padStart(2, "0")}-${String(ist.getDate()).padStart(2, "0")}`;
+    }
+
+    const [ty, tm, td] = todayStr.split("-").map(Number);
+    const [sy, sm, sd] = String(CFG.startDate || "2026-12-10").split("-").map(Number);
+    const todayUTC = Date.UTC(ty, tm - 1, td);
+    const startUTC = Date.UTC(sy, sm - 1, sd);
+    const elapsed = Math.floor((todayUTC - startUTC) / 86400000);
+
+    const total = Number(CFG.totalDays) || 60;
+    const currentDay = elapsed < 0 ? 1 : Math.min(total, elapsed + 1);
+    const daysLeft = elapsed < 0 ? total : Math.max(0, total - elapsed);
+    return { currentDay, daysLeft, isEnded: elapsed >= total };
+  }
+
+  // Bug 5 & 22: Keep 60 Days & ₹70,000 intact while updating Day counter & ₹10+ minimum
+  function patchStaticTexts(currentDay) {
+    const dayStr = `DAY ${String(currentDay).padStart(2, "0")} / ${CFG.totalDays}`;
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const parent = node.parentElement;
+      if (!parent || parent.tagName === "SCRIPT" || parent.tagName === "STYLE") continue;
+      if (parent.closest("#cb-lb-wrap, #cb-wall-wrap, #cb-vip-wrap, #cb-qr-modal, #cb-toast, #cb-quick-claim")) continue;
+
+      const orig = node.nodeValue;
+      const updated = orig
+        .replace(/DAY\s*\d+\s*\/\s*\d+/gi, dayStr)
+        .replace(/30-DAY/g, "60-DAY")
+        .replace(/30-Day/gi, "60-Day")
+        .replace(/30\s*Din/gi, "60 Din")
+        .replace(/₹\s*35,000/g, "₹70,000")
+        .replace(/\b35,000\b/g, "70,000")
+        .replace(/\b35k\b/gi, "70k")
+        .replace(/(?:₹|Rs\.?)\s*1\+/gi, "₹10+")
+        .replace(/(?:₹|Rs\.?)\s*1\s*bhej/gi, "₹10 bhej");
+
+      if (updated !== orig) node.nodeValue = updated;
+    }
+  }
+
+  // Bug 11, 12, 13, 17, 18, 19: Merge Verified Supporters + Instant Local Return Claims
+  function getLocalClaims() {
+    try {
+      const raw = store.get("cb_instant_claims");
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.filter((c) => c && Date.now() - (c.ts || 0) < 86400000) : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function saveLocalClaim(handle, amount) {
+    const clean = normalizeHandle(handle);
+    const amt = Math.max(CFG.minSupport, parseAmount(amount) || CFG.minSupport);
+    if (!clean) return;
+    const list = getLocalClaims();
+    const existing = list.find((item) => item.handle === clean);
+    if (existing) {
+      existing.amount += amt;
+      existing.count = (existing.count || 1) + 1;
+      existing.ts = Date.now();
+    } else {
+      list.push({ handle: clean, amount: amt, count: 1, ts: Date.now() });
+    }
+    store.set("cb_instant_claims", JSON.stringify(list));
+    store.set("cb_insta_handle", clean);
+  }
+
+  function rebuildSupporterLists(rawVerified) {
+    const map = new Map();
+    (Array.isArray(rawVerified) ? rawVerified : []).forEach((item, idx) => {
+      if (!item || typeof item !== "object") return;
+      const handle = normalizeHandle(item.handle || item.insta || item.username || item.name);
+      if (!handle) return;
+      const amt = parseAmount(item.amount ?? item.amt ?? item.rupees);
+      if (amt <= 0) return;
+
+      const cleanUser = handle.slice(1);
+      if (map.has(handle)) {
+        const prev = map.get(handle);
+        prev.amount += amt;
+        prev.count += 1;
+        if (item.link) prev.link = safeInstaLink(item.link, cleanUser);
+      } else {
+        map.set(handle, {
+          handle,
+          amount: amt,
+          count: 1,
+          firstIdx: idx,
+          instant: false,
+          link: safeInstaLink(item.link, cleanUser)
+        });
+      }
+    });
+
+    VERIFIED_LIST = Array.from(map.values())
+      .filter((s) => s.amount >= CFG.minSupport)
+      .sort((a, b) => (b.amount - a.amount) || (a.firstIdx - b.firstIdx));
+
+    // Merge instant local claims (for immediate live display right after user pays)
+    const displayMap = new Map(VERIFIED_LIST.map((s) => [s.handle, { ...s }]));
+    const activeClaims = [];
+
+    getLocalClaims().forEach((claim, cIdx) => {
+      const h = normalizeHandle(claim.handle);
+      if (!h) return;
+      const verifiedObj = map.get(h);
+      // If official data.json already reflects this payment, drop local claim
+      if (verifiedObj && verifiedObj.amount >= claim.amount) return;
+
+      activeClaims.push(claim);
+      if (displayMap.has(h)) {
+        const d = displayMap.get(h);
+        if (claim.amount > d.amount) d.amount = claim.amount;
+        d.instant = true;
+      } else {
+        displayMap.set(h, {
+          handle: h,
+          amount: claim.amount,
+          count: claim.count || 1,
+          firstIdx: 10000 + cIdx,
+          instant: true,
+          link: `https://instagram.com/${h.slice(1)}`
+        });
+      }
+    });
+
+    store.set("cb_instant_claims", JSON.stringify(activeClaims));
+    DISPLAY_LIST = Array.from(displayMap.values())
+      .filter((s) => s.amount >= CFG.minSupport)
+      .sort((a, b) => (b.amount - a.amount) || (a.firstIdx - b.firstIdx));
+  }
+
+  // Bug 11: Auto-detect URL return params (?paid=1&handle=@user&amt=50 or #paid=1...)
+  function checkAutoReturnFromPayment() {
+    try {
+      const combined = (window.location.search || "") + "&" + (window.location.hash || "").replace(/^#/, "");
+      const params = new URLSearchParams(combined);
+      if (params.get("paid") === "1" || params.get("claim")) {
+        const h = normalizeHandle(params.get("handle") || params.get("claim") || store.get("cb_pending_checkout_handle"));
+        const a = parseAmount(params.get("amt") || store.get("cb_pending_checkout_amt")) || CFG.minSupport;
+        if (h) {
+          saveLocalClaim(h, a);
+          store.del("cb_pending_checkout_handle");
+          store.del("cb_pending_checkout_amt");
+          showToast(`🎉 Welcome back ${h}! ₹${inr(a)} live wall par add ho gaya!`);
+          if (window.history && window.history.replaceState) {
+            window.history.replaceState({}, document.title, window.location.pathname);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  // Bug 7, 14, 46, 49, 50: Upgrade Hero Claim Box
+  function upgradeClaimBox() {
+    const input = document.querySelector("input[placeholder*='insta' i], input[type='text']");
+    if (!input) return;
+
+    input.setAttribute("autocapitalize", "none");
+    input.setAttribute("autocorrect", "off");
+    input.setAttribute("spellcheck", "false");
+    input.style.fontSize = "16px"; // Prevents iOS Safari zoom
+
+    if (document.getElementById("cb-tier-pills")) return;
+
+    const saved = store.get("cb_insta_handle");
+    if (saved && !input.value) input.value = saved;
+
+    const tiers = [
+      { amt: 10, label: "₹10 Wall" },
+      { amt: 50, label: "₹50 Top-20" },
+      { amt: 100, label: "₹100 Pro" },
+      { amt: 500, label: "₹500 👑 VIP" }
+    ];
+
+    const wrap = document.createElement("div");
+    wrap.id = "cb-tier-pills";
+    wrap.style.cssText = "display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px;";
+    wrap.innerHTML = tiers.map((t, idx) => `
+      <button type="button" data-amt="${t.amt}" style="min-height:40px;background:${idx === 0 ? "rgba(24,230,193,0.18)" : "#08161c"};border:1px solid ${idx === 0 ? "#18e6c1" : "#183a48"};color:${t.amt >= 500 ? "#fbbf24" : "#f1f5f9"};font-size:11px;font-weight:800;padding:7px 4px;border-radius:10px;cursor:pointer;">
+        ${t.label}
+      </button>
+    `).join("");
+
+    input.parentNode.insertBefore(wrap, input);
+
+    const ctaBtn = Array.from(document.querySelectorAll("button")).find((b) => /Support\s*₹.*Claim/i.test(b.textContent));
+
+    wrap.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-amt]");
+      if (!btn) return;
+      wrap.querySelectorAll("button").forEach((b) => {
+        b.style.background = "#08161c";
+        b.style.borderColor = "#183a48";
+      });
+      btn.style.background = "rgba(24,230,193,0.18)";
+      btn.style.borderColor = "#18e6c1";
+      SELECTED_AMT = Number(btn.dataset.amt) || 10;
+
+      const quickAmtInp = document.getElementById("cb-quick-amt");
+      if (quickAmtInp) quickAmtInp.value = SELECTED_AMT;
+
+      if (ctaBtn) {
+        ctaBtn.textContent = SELECTED_AMT >= 500
+          ? "Support ₹500 👑 VIP & Naam Claim Karein →"
+          : `Support ₹${SELECTED_AMT}+ & Apna Naam Claim Karein →`;
+      }
+      showToast(SELECTED_AMT >= 500 ? "👑 VIP Tier: Permanent Name + Clickable Insta Link!" : `⚡ ₹${SELECTED_AMT} selected — Note mein @handle zaroor likhein!`);
+    });
+
+    if (ctaBtn && !ctaBtn.dataset.cbBound) {
+      ctaBtn.dataset.cbBound = "1";
+      ctaBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const formatted = normalizeHandle(input.value);
+        if (formatted) {
+          input.value = formatted;
+          input.style.borderColor = "#18e6c1";
+          store.set("cb_insta_handle", formatted);
+          store.set("cb_pending_checkout_handle", formatted);
+          store.set("cb_pending_checkout_amt", String(SELECTED_AMT));
+          const quickHandleInp = document.getElementById("cb-quick-handle");
+          if (quickHandleInp) quickHandleInp.value = formatted;
+          copyText(formatted);
+          showToast(`✅ ${formatted} copy ho gaya! Neeche QR scan ya Sygil se ₹${SELECTED_AMT}+ bhejein.`);
+        } else {
+          input.style.borderColor = "#fbbf24";
+          input.focus();
+          showToast("✍️ Apna @instagram_id likhein (ya neeche QR scan karein)");
+        }
+        const qrImg = findQRImage();
+        const qrCard = findSectionCard(qrImg);
+        if (qrCard) {
+          const y = qrCard.getBoundingClientRect().top + window.scrollY - 74;
+          window.scrollTo({ top: Math.max(0, y), behavior: "smooth" });
+        }
+      }, true);
+    }
+  }
+
+  // Bug 26 & 44: Exact QR Image Finder with Fallback
+  function findQRImage() {
+    const qrHeading = Array.from(document.querySelectorAll("h2, h3, div")).find(
+      (el) => el.children.length === 0 && /Direct UPI\s*\/\s*QR/i.test(el.textContent)
+    );
+    const qrCard = findSectionCard(qrHeading);
+    const img = (qrCard && qrCard.querySelector("img")) || document.querySelector("img[src*='qr' i], img[alt*='qr' i]");
+    if (img && !img.dataset.cbFallbackBound) {
+      img.dataset.cbFallbackBound = "1";
+      img.addEventListener("error", () => {
+        if (!img.dataset.cbFallbackUsed) {
+          img.dataset.cbFallbackUsed = "1";
+          img.src = "https://api.qrserver.com/v1/create-qr-code/?size=420x420&data=" + encodeURIComponent(CFG.sygilUrl);
+        }
+      });
+    }
+    return img;
+  }
+
+  // Bug 39: Fast Leaderboard Row Renderer
+  function renderLeaderboardRows(list, container) {
+    const topAmt = DISPLAY_LIST.length > 0 ? DISPLAY_LIST[0].amount : 0;
+    if (list.length === 0) {
+      container.innerHTML = `<div style="font-size:12px;color:#94a3b8;padding:10px 0;">Koi matching @handle nahi mila.</div>`;
+      return;
+    }
+    container.innerHTML = list.slice(0, 20).map((s) => {
+      const rank = DISPLAY_LIST.indexOf(s) + 1;
+      const medal = rank === 1 ? "🥇 #1" : rank === 2 ? "🥈 #2" : rank === 3 ? "🥉 #3" : `#${rank}`;
+      const gap = rank > 1 ? `<span style="display:block;font-size:10.5px;color:#94a3b8;">#1 ke liye ₹${inr(topAmt - s.amount + 10)} aur</span>` : "";
+      const tag = s.instant
+        ? `<span style="font-size:10px;background:rgba(24,230,193,0.18);color:#18e6c1;padding:2px 6px;border-radius:6px;margin-left:5px;">⚡ Live</span>`
+        : (s.count > 1 ? `<span style="font-size:10px;background:rgba(24,230,193,0.15);color:#18e6c1;padding:2px 6px;border-radius:6px;margin-left:5px;">${s.count}x</span>` : "");
+      return `
+        <div style="display:flex;justify-content:space-between;align-items:center;background:rgba(0,0,0,0.34);border:1px solid ${rank === 1 ? "rgba(245,158,11,0.5)" : "rgba(255,255,255,0.08)"};padding:9px 12px;border-radius:11px;margin-top:8px;">
+          <div>
+            <b style="color:${rank === 1 ? "#fbbf24" : "#18e6c1"};margin-right:6px;">${medal}</b>
+            <a href="${esc(s.link)}" target="_blank" rel="noopener noreferrer" style="color:#fff;font-weight:700;text-decoration:none;">${esc(s.handle)}</a>
+            ${tag}
+            ${gap}
+          </div>
+          <b style="color:#34d399;font-size:14px;">₹${inr(s.amount)}</b>
+        </div>`;
+    }).join("");
+  }
+
+  // Bug 1, 2, 3, 4, 20, 36, 40: Idempotent Batched DOM Sync
+  function runSync() {
+    if (isSyncing) return;
+    isSyncing = true;
+    if (observer) observer.disconnect();
+
+    try {
+      const supporters = DISPLAY_LIST;
+      const { currentDay, daysLeft, isEnded } = getISTDayStats();
+      patchStaticTexts(currentDay);
+
+      const raised = supporters.reduce((sum, s) => sum + s.amount, 0);
+      const remaining = Math.max(0, CFG.goal - raised);
+      const extra = Math.max(0, raised - CFG.goal);
+      const pct = Math.min(100, (raised / CFG.goal) * 100);
+      const dailyTarget = daysLeft > 0 ? Math.ceil(remaining / daysLeft) : remaining;
+      const openSpots = Math.max(0, 20 - supporters.slice(0, 20).length);
+      const vips = supporters.filter((s) => s.amount >= 500);
+
+      // Update Hero Big Amount
+      let heroAmtEl = document.querySelector("[data-cb-hero-amt='1']");
+      if (!heroAmtEl) {
+        const goalSpan = Array.from(document.querySelectorAll("span, div")).find(
+          (el) => el.children.length === 0 && /\/\s*₹\s*70,000/.test(el.textContent)
+        );
+        if (goalSpan && goalSpan.parentElement) {
+          heroAmtEl = goalSpan.parentElement;
+          heroAmtEl.dataset.cbHeroAmt = "1";
+        }
+      }
+      if (heroAmtEl) {
+        heroAmtEl.innerHTML = `₹${inr(raised)} <span style="font-size:18px;opacity:0.72;">/ ₹${inr(CFG.goal)}</span>`;
+      }
+
+      // Update Hero Sub-Line & Progress Bar
+      let heroSubEl = document.querySelector("[data-cb-hero-sub='1']");
+      if (!heroSubEl) {
+        heroSubEl = Array.from(document.querySelectorAll("div, p, span")).find(
+          (el) => el.children.length === 0 && /Poora\s*•\s*Daily/i.test(el.textContent)
+        );
+        if (heroSubEl) heroSubEl.dataset.cbHeroSub = "1";
+      }
+      if (heroSubEl) {
+        const remTxt = remaining > 0
+          ? `₹${inr(remaining)} Aur Chahiye`
+          : (extra > 0 ? `🎉 Goal Poora (+₹${inr(extra)} Extra!)` : "🎉 Goal Poora!");
+        const dailyTxt = isEnded ? "Mission Ended" : `Daily: ₹${inr(dailyTarget)}/din`;
+        heroSubEl.innerHTML = `${pct.toFixed(1)}% Poora • <strong style="color:#fbbf24;">${remTxt}</strong> • ${dailyTxt}`;
+
+        const track = heroSubEl.nextElementSibling;
+        if (track && track.firstElementChild && track.offsetHeight <= 24) {
+          track.firstElementChild.style.width = `${pct}%`;
+        }
+      }
+            // Update Stat Boxes & Corner Pill Badges
+      document.querySelectorAll("div, span").forEach((el) => {
+        if (el.children.length !== 0) return;
+        const txt = el.textContent.trim();
+        if (txt === "Din Baaki" && el.previousElementSibling) el.previousElementSibling.textContent = daysLeft;
+        else if (txt === "Pro Spots" && el.previousElementSibling) el.previousElementSibling.textContent = `${openSpots} / 20`;
+        else if (txt === "Supporters" && el.previousElementSibling) el.previousElementSibling.textContent = supporters.length;
+        else if (/^\d+\s*VIPs?$/i.test(txt)) el.textContent = `${vips.length} VIP${vips.length === 1 ? "" : "s"}`;
+        else if (/^\d+\s*Spots\s*Open$/i.test(txt)) el.textContent = `${openSpots} Spots Open`;
+        else if (/^\d+\s*LEFT$/i.test(txt)) el.textContent = `${openSpots} LEFT`;
+        else if (/^\d+\s*Supporters?$/i.test(txt)) el.textContent = `${supporters.length} Supporter${supporters.length === 1 ? "" : "s"}`;
+        else if (/raised\s*•/i.test(txt)) el.textContent = `₹${inr(raised)} raised • ₹${inr(remaining)} baaki • ${openSpots} Pro spots open`;
+      });
+
+      // Render VIPs, Top-20 Leaderboard & Founding Wall
+      if (supporters.length > 0) {
+        document.querySelectorAll("h2, h3, div").forEach((heading) => {
+          if (heading.children.length > 0) return;
+          const txt = heading.textContent.trim();
+          const card = findSectionCard(heading);
+          if (!card) return;
+
+          if (txt.includes("Top-20 Leaderboard")) {
+            let box = card.querySelector("#cb-lb-wrap");
+            if (!box) {
+              const p = card.querySelector("p");
+              if (p) {
+                box = document.createElement("div");
+                box.id = "cb-lb-wrap";
+                box.innerHTML = `
+                  <input type="text" id="cb-rank-search" autocapitalize="none" autocorrect="off" placeholder="🔍 Apna @insta_id search karke rank dekhein..." style="width:100%;background:#08161c;border:1px solid #183a48;color:#fff;padding:9px 11px;border-radius:10px;font-size:16px;margin-top:8px;outline:none;" />
+                  <div id="cb-lb-list"></div>
+                `;
+                p.replaceWith(box);
+                box.querySelector("#cb-rank-search").addEventListener("input", (ev) => {
+                  const q = ev.target.value.trim().toLowerCase();
+                  renderLeaderboardRows(q ? DISPLAY_LIST.filter((s) => s.handle.includes(q)) : DISPLAY_LIST, box.querySelector("#cb-lb-list"));
+                });
+              }
+            }
+            if (box) {
+              const searchVal = (box.querySelector("#cb-rank-search")?.value || "").trim().toLowerCase();
+              renderLeaderboardRows(searchVal ? supporters.filter((s) => s.handle.includes(searchVal)) : supporters, box.querySelector("#cb-lb-list"));
+            }
+          }
+
+          if (txt.includes("Founding Wall")) {
+            let wall = card.querySelector("#cb-wall-wrap");
+            if (!wall) {
+              const p = card.querySelector("p");
+              if (p) {
+                wall = document.createElement("div");
+                wall.id = "cb-wall-wrap";
+                wall.style.cssText = "display:flex;flex-wrap:wrap;gap:7px;margin-top:9px;";
+                p.replaceWith(wall);
+              }
+            }
+            if (wall) {
+              wall.innerHTML = supporters.map((s) => `
+                <a href="${esc(s.link)}" target="_blank" rel="noopener noreferrer" style="background:rgba(0,0,0,0.34);border:1px solid rgba(255,255,255,0.1);padding:5px 10px;border-radius:999px;font-size:12px;color:#fff;text-decoration:none;font-weight:700;">
+                  ${esc(s.handle)} <span style="color:#18e6c1;">₹${inr(s.amount)}</span>
+                </a>`).join("");
+            }
+          }
+
+          if (txt.includes("VIP Founding Partners") && vips.length > 0) {
+            card.querySelectorAll("div").forEach((box) => {
+              if (box !== card && /VIP Slot #01/i.test(box.textContent) && box.offsetHeight < 90) box.remove();
+            });
+            let vipWrap = card.querySelector("#cb-vip-wrap");
+            if (!vipWrap) {
+              const p = card.querySelector("p");
+              if (p) {
+                vipWrap = document.createElement("div");
+                vipWrap.id = "cb-vip-wrap";
+                p.replaceWith(vipWrap);
+              }
+            }
+            if (vipWrap) {
+              vipWrap.innerHTML = vips.map((v) => `
+                <div style="display:flex;justify-content:space-between;align-items:center;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.45);padding:9px 12px;border-radius:10px;margin-top:8px;">
+                  <div>👑 <a href="${esc(v.link)}" target="_blank" rel="noopener noreferrer" style="color:#fff;font-weight:700;text-decoration:none;">${esc(v.handle)}</a></div>
+                  <b style="color:#fbbf24;">₹${inr(v.amount)}</b>
+                </div>`).join("");
+            }
+          }
+        });
+      }
+    } finally {
+      isSyncing = false;
+      if (observer) observer.observe(document.body, { childList: true, subtree: true });
+    }
+  }
+
+  function scheduleSync() {
+    if (syncQueued) return;
+    syncQueued = true;
+    requestAnimationFrame(() => {
+      syncQueued = false;
+      runSync();
+    });
+  }
+
+  // Instant Post-Payment & QR-Scan Live Claim Box
+  function injectInstantClaimBox() {
+    const qrImg = findQRImage();
+    const qrCard = findSectionCard(qrImg);
+    if (!qrCard || document.getElementById("cb-quick-claim")) return;
+
+    const savedHandle = store.get("cb_insta_handle") || "";
+    const box = document.createElement("div");
+    box.id = "cb-quick-claim";
+    box.style.cssText = "margin-top:12px;background:#08161c;border:1px solid rgba(24,230,193,0.35);border-radius:14px;padding:12px;";
+    box.innerHTML = `
+      <div style="font-size:12.5px;font-weight:800;color:#18e6c1;margin-bottom:4px;">⚡ QR Scan / Save Karke Pay Kar Diya?</div>
+      <div style="font-size:11px;color:#94a3b8;margin-bottom:8px;">Apna @instagram_id aur paid amount daalein — aapka naam <strong>turant live</strong> wall & leaderboard par dikhne lagega:</div>
+      <div style="display:grid;grid-template-columns:1fr 84px;gap:6px;margin-bottom:8px;">
+        <input type="text" id="cb-quick-handle" value="${esc(savedHandle)}" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="@aapka_insta_id" style="width:100%;background:#0c1f27;border:1px solid #183a48;color:#fff;padding:9px 10px;border-radius:10px;font-size:16px;outline:none;" />
+        <input type="number" id="cb-quick-amt" value="${SELECTED_AMT}" min="10" inputmode="numeric" placeholder="₹10" style="width:100%;background:#0c1f27;border:1px solid #183a48;color:#34d399;font-weight:800;padding:9px 8px;border-radius:10px;font-size:16px;outline:none;text-align:center;" />
+      </div>
+      <button id="cb-quick-submit" type="button" style="width:100%;min-height:42px;background:#18e6c1;color:#042f2e;font-size:12.5px;font-weight:800;border:none;border-radius:10px;cursor:pointer;">✅ Payment Done — Naam Turant Live Karein</button>
+    `;
+    qrCard.appendChild(box);
+
+    box.querySelector("#cb-quick-submit").addEventListener("click", () => {
+      const hInp = box.querySelector("#cb-quick-handle");
+      const aInp = box.querySelector("#cb-quick-amt");
+      const handle = normalizeHandle(hInp.value);
+      const amt = parseAmount(aInp.value);
+
+      if (!handle) {
+        hInp.style.borderColor = "#fbbf24";
+        hInp.focus();
+        showToast("✍️ Pehle apna @instagram_id likhein!");
+        return;
+      }
+      if (amt < CFG.minSupport) {
+        aInp.style.borderColor = "#fbbf24";
+        aInp.focus();
+        showToast(`⚠️ Minimum support ₹${CFG.minSupport} hai!`);
+        return;
+      }
+
+      hInp.value = handle;
+      hInp.style.borderColor = "#18e6c1";
+      aInp.style.borderColor = "#18e6c1";
+      saveLocalClaim(handle, amt);
+      rebuildSupporterLists(VERIFIED_LIST);
+      runSync();
+      showToast(`🎉 ${handle} (₹${inr(amt)}) turant live wall par add ho gaya!`);
+
+      const lbEl = document.getElementById("cb-lb-wrap") || document.getElementById("cb-wall-wrap");
+      if (lbEl) {
+        const y = lbEl.getBoundingClientRect().top + window.scrollY - 90;
+        window.scrollTo({ top: Math.max(0, y), behavior: "smooth" });
+      }
+    });
+  }
+    // Accessible iPhone & Instagram QR Modal
+  function closeQRModal() {
+    const modal = document.getElementById("cb-qr-modal");
+    if (modal && modal.style.display !== "none") modal.style.display = "none";
+  }
+
+  function openQRModal(imgSrc) {
+    let modal = document.getElementById("cb-qr-modal");
+    if (!modal) {
+      modal = document.createElement("div");
+      modal.id = "cb-qr-modal";
+      modal.setAttribute("role", "dialog");
+      modal.setAttribute("aria-modal", "true");
+      modal.style.cssText = "position:fixed;inset:0;background:rgba(4,12,16,0.95);z-index:10001;display:flex;align-items:center;justify-content:center;padding:18px;text-align:center;";
+      modal.innerHTML = `
+        <div style="background:#0c1f27;border:1px solid #18e6c1;border-radius:20px;padding:16px;max-width:340px;width:100%;">
+          <div style="font-size:15px;font-weight:800;color:#fff;margin-bottom:4px;">📲 ${isIOS ? "iPhone Photos Mein Save Karein" : "QR Save Ya Screenshot Lein"}</div>
+          <div style="font-size:11.5px;color:#94a3b8;margin-bottom:10px;">QR par <strong>2 sec ungli daba kar</strong> "${isIOS ? "Add to Photos" : "Save Image"}" chunein, ya screenshot lekar GPay/PhonePe se scan karein.${isMetaWebView ? "<br><span style='color:#fbbf24;'>Tip: Upar ⋮ / Safari icon dabakar external browser mein direct save bhi chalega.</span>" : ""}</div>
+          <div style="background:#ffffff;padding:18px;border-radius:14px;margin-bottom:10px;">
+            <img id="cb-modal-qr-img" src="${esc(imgSrc)}" style="width:100%;height:auto;display:block;image-rendering:pixelated;" alt="Scan Challenge Bus QR" />
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-bottom:8px;">
+            <button id="cb-copy-upi-btn" type="button" style="min-height:42px;background:#102833;border:1px solid #183a48;color:#fff;font-size:11.5px;font-weight:700;padding:8px 6px;border-radius:10px;cursor:pointer;">📋 Copy ID</button>
+            <a href="${CFG.sygilUrl}" target="_blank" rel="noopener noreferrer" style="min-height:42px;background:#102833;border:1px solid #183a48;color:#18e6c1;font-size:11.5px;font-weight:700;padding:8px 6px;border-radius:10px;text-decoration:none;display:flex;align-items:center;justify-content:center;">🔗 Sygil Page</a>
+          </div>
+          <button id="cb-modal-close" type="button" style="width:100%;min-height:44px;background:#18e6c1;color:#042f2e;font-weight:800;border:none;padding:11px;border-radius:12px;font-size:14px;cursor:pointer;">Band Karein</button>
+        </div>
+      `;
+      document.body.appendChild(modal);
+      modal.addEventListener("click", (ev) => { if (ev.target === modal) closeQRModal(); });
+      modal.querySelector("#cb-modal-close").addEventListener("click", closeQRModal);
+      modal.querySelector("#cb-copy-upi-btn").addEventListener("click", () => {
+        copyText(CFG.upiHandle);
+        showToast(`✅ ${CFG.upiHandle} copy ho gaya!`);
+      });
+      document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeQRModal(); });
+      window.addEventListener("popstate", closeQRModal);
+    } else {
+      modal.querySelector("#cb-modal-qr-img").src = imgSrc;
+      modal.style.display = "flex";
+    }
+    try { window.history.pushState({ cbModal: 1 }, ""); } catch (_) {}
+  }
+
+  // iPhone Web Share Save + Android Direct Gallery Download
+  function renderWhiteBorderQR(sourceImg, callback) {
+    const w0 = sourceImg.naturalWidth || sourceImg.width || 0;
+    const h0 = sourceImg.naturalHeight || sourceImg.height || 0;
+    if (w0 < 20 || h0 < 20) return callback(null);
+
+    const pad = 48;
+    const canvas = document.createElement("canvas");
+    canvas.width = w0 + pad * 2;
+    canvas.height = h0 + pad * 2;
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(sourceImg, pad, pad, w0, h0);
+    canvas.toBlob(callback, "image/png");
+  }
+
+  function finishDownload(blob, btn, fallbackSrc) {
+    if (isIOS && navigator.canShare && navigator.share) {
+      try {
+        const file = new File([blob], "ChallengeBus-QR.png", { type: "image/png" });
+        if (navigator.canShare({ files: [file] })) {
+          navigator.share({ files: [file], title: "Challenge Bus QR" })
+            .then(() => {
+              btn.textContent = "✅ Saved to Photos!";
+              showToast("✅ Apple Photos mein QR save ho gaya!");
+            })
+            .catch(() => {})
+            .finally(() => {
+              setTimeout(() => { btn.textContent = "⬇️ Save QR Photo"; isDownloadingQR = false; }, 2200);
+            });
+          return;
+        }
+      } catch (_) {}
+      isDownloadingQR = false;
+      openQRModal(fallbackSrc);
+      return;
+    }
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "ChallengeBus-QR.png";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+    btn.textContent = "✅ Saved to Gallery!";
+    showToast("✅ Clean White-Border QR gallery/downloads mein save ho gayi!");
+    setTimeout(() => {
+      btn.textContent = "⬇️ Save QR Photo";
+      isDownloadingQR = false;
+    }, 2400);
+  }
+
+  document.addEventListener("click", function (e) {
+    const shareBtn = e.target.closest("button");
+    if (shareBtn && shareBtn.textContent.trim() === "Share") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (navigator.share && !isMetaWebView) {
+        navigator.share({ title: "@challangebus51 — 60-Day Live Build", url: window.location.href }).catch(() => {});
+      } else {
+        copyText(window.location.href);
+        showToast("🔗 Website link copy ho gaya!");
+      }
+      return;
+    }
+
+    const btn = e.target.closest("button, a");
+    if (!btn || !/save\s*qr/i.test(btn.textContent)) return;
+
+    e.preventDefault();
+    e.stopImmediatePropagation();
+
+    const img = findQRImage();
+    if (!img) return;
+
+    if (isMetaWebView) {
+      openQRModal(img.src);
+      return;
+    }
+
+    if (isDownloadingQR) return;
+    isDownloadingQR = true;
+
+    try {
+      renderWhiteBorderQR(img, (blob) => {
+        if (blob) return finishDownload(blob, btn, img.src);
+        isDownloadingQR = false;
+        openQRModal(img.src);
+      });
+    } catch (_) {
+      fetch(img.src)
+        .then((r) => r.blob())
+        .then((rawBlob) => {
+          const objUrl = URL.createObjectURL(rawBlob);
+          const tmp = new Image();
+          tmp.onload = () => {
+            renderWhiteBorderQR(tmp, (pngBlob) => {
+              URL.revokeObjectURL(objUrl);
+              if (pngBlob) finishDownload(pngBlob, btn, img.src);
+              else { isDownloadingQR = false; openQRModal(img.src); }
+            });
+          };
+          tmp.onerror = () => { URL.revokeObjectURL(objUrl); isDownloadingQR = false; openQRModal(img.src); };
+          tmp.src = objUrl;
+        })
+        .catch(() => { isDownloadingQR = false; openQRModal(img.src); });
+    }
+  }, true);
+
+  // Cached Boot + Live data.json Sync
+  function applyDataPayload(data) {
+    if (!data || typeof data !== "object") return;
+    if (data.startDate) CFG.startDate = String(data.startDate);
+    if (data.liveJsonUrl && /^https:\/\//i.test(data.liveJsonUrl)) CFG.liveJsonUrl = data.liveJsonUrl;
+    CFG.totalDays = 60;
+    CFG.goal = 70000;
+
+    const list = Array.isArray(data) ? data : (data.supporters || data.donations || []);
+    rebuildSupporterLists(list);
+    runSync();
+
+    if (CFG.liveJsonUrl) {
+      fetch(CFG.liveJsonUrl + (CFG.liveJsonUrl.includes("?") ? "&" : "?") + "t=" + Date.now(), { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((liveData) => {
+          if (!liveData) return;
+          const extraList = Array.isArray(liveData) ? liveData : (liveData.supporters || liveData.donations || []);
+          rebuildSupporterLists([...list, ...extraList]);
+          runSync();
+        })
+        .catch(() => {});
+    }
+  }
+
+  function fetchLatestData() {
+    fetch("data.json?t=" + Date.now(), { cache: "no-store" })
+      .then((r) => (r.ok ? r.text() : null))
+      .then((rawText) => {
+        if (!rawText) return;
+        const parsed = JSON.parse(rawText);
+        store.set("cb_cached_json", rawText);
+        applyDataPayload(parsed);
+      })
+      .catch(() => {
+        rebuildSupporterLists(VERIFIED_LIST);
+        runSync();
+      });
+  }
+
+  // Boot Sequence
+  checkAutoReturnFromPayment();
+  try {
+    const cached = store.get("cb_cached_json");
+    if (cached) applyDataPayload(JSON.parse(cached));
+  } catch (_) {}
+
+  const observer = new MutationObserver(scheduleSync);
+  upgradeClaimBox();
+  injectInstantClaimBox();
+  rebuildSupporterLists(VERIFIED_LIST);
+  runSync();
+  fetchLatestData();
+
+  let timerId = setInterval(fetchLatestData, 90000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      clearInterval(timerId);
+    } else {
+      fetchLatestData();
+      timerId = setInterval(fetchLatestData, 90000);
+    }
+  });
+})();
+</script>
 </body>
 </html>
