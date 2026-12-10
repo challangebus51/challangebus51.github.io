@@ -855,7 +855,7 @@ def caption_groups(words, bounds):
         if groups[i + 1][0]["s"] - groups[i][-1]["e"] < 0.25:
             groups[i][-1]["e"] = max(groups[i][-1]["s"] + 0.05, groups[i + 1][0]["s"])
     return groups
-      def render(s, bounds, words, mouth, row_times, out):
+def render(s, bounds, words, mouth, row_times, out):
     pal = PALETTES[(s["day"] - 1) % len(PALETTES)]
     room = static_room(pal, s["day"])
     qr = make_qr(s["url"], size=300)
