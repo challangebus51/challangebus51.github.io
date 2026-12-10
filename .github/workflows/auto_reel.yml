@@ -20,22 +20,97 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Tools
+      - name: Install System & Python Dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
-          pip install --quiet numpy edge-tts pillow
+          pip install --quiet --upgrade pip
+          pip install --quiet numpy edge-tts pillow requests
+
+      - name: Brahmastra Self-Heal & Syntax Guard for make_reel.py
+        run: |
+          set -euo pipefail
+          python - << 'EOF'
+          import ast
+          from pathlib import Path
+
+          path = Path("make_reel.py")
+          if not path.exists():
+              raise SystemExit("CRITICAL: make_reel.py missing in repo root.")
+
+          src = path.read_text(encoding="utf-8", errors="ignore")
+
+          # 1. Normalize tabs and line endings
+          src = src.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+
+          # 2. Split glued rounded_rectangle calls around line 773-774
+          src = src.replace("width=2) d.rounded_rectangle", "width=2)\n            d.rounded_rectangle")
+          src = src.replace(") d.rounded_rectangle", ")\n            d.rounded_rectangle")
+
+          def try_parse(text: str):
+              try:
+                  ast.parse(text)
+                  return True, None
+              except SyntaxError as err:
+                  return False, err
+
+          ok, err = try_parse(src)
+
+          # 3. Safe auto-repair pass if IndentationError hits near line 773-776
+          if not ok and isinstance(err, IndentationError) and err.lineno:
+              lines = src.split("\n")
+              idx = err.lineno - 1
+              if 0 <= idx < len(lines):
+                  # Align offending line with previous non-empty line indentation
+                  prev_indent = ""
+                  for j in range(idx - 1, -1, -1):
+                      if lines[j].strip():
+                          prev_indent = lines[j][: len(lines[j]) - len(lines[j].lstrip(" "))]
+                          break
+                  stripped = lines[idx].lstrip(" ")
+                  if stripped:
+                      lines[idx] = prev_indent + stripped
+                      repaired = "\n".join(lines)
+                      ok2, err2 = try_parse(repaired)
+                      if ok2:
+                          src = repaired
+                          ok, err = True, None
+                      else:
+                          err = err2
+
+          path.write_text(src, encoding="utf-8")
+
+          if not ok and err is not None:
+              lines = src.splitlines()
+              ln = err.lineno or 0
+              snippet = lines[ln - 1] if 1 <= ln <= len(lines) else ""
+              print(f"SYNTAX_ERROR at line {ln}: {err.msg}")
+              print(f"OFFENDING_LINE {ln}: {snippet}")
+              raise SystemExit(1)
+
+          print("BRAHMASTRA_GUARD_PASSED: make_reel.py is syntactically valid.")
+          EOF
 
       - name: Generate 100-Expert Master Reel
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python make_reel.py
-
-      - name: Save Reel to GitHub
+          REEL_WIDTH: "1080"
+          REEL_HEIGHT: "1920"
+          REEL_FPS: "30"
         run: |
+          set -euo pipefail
+          python make_reel.py
+          test -s latest_reel.mp4 || { echo "ERROR: latest_reel.mp4 was not generated or is empty."; exit 1; }
+          echo "SUCCESS: latest_reel.mp4 generated cleanly."
+
+      - name: Save Reel & Metadata to GitHub
+        run: |
+          set -euo pipefail
           git config user.name "AutoReelBot"
           git config user.email "bot@users.noreply.github.com"
-          git add latest_reel.mp4 reel_history.json
-          git diff --cached --quiet || git commit -m "Auto-update daily viral reel"
+          git add latest_reel.mp4
+          [ -f reel_history.json ] && git add reel_history.json || true
+          git diff --cached --quiet || git commit -m "Auto-update daily viral reel [Brahmastra]"
           git push
           
