@@ -192,7 +192,7 @@
       : "https://api.qrserver.com/v1/create-qr-code/?size=420x420&data=" + encodeURIComponent(CFG.sygilUrl);
     
                                                                                                                                                                                                                                                                                               
-                                                                                                                                                                                                                                                                                        }`;
+                                                                                                                                                                                                                                                                                        
    let m = document.getElementById("cb-v10-qr-modal");
     if (!m) {
       m = document.createElement("div");
