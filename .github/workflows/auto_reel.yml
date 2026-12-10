@@ -1,0 +1,185 @@
+name: Auto Viral Reel Studio
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 2 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  build-reel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install System & Python Dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core || true
+
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet numpy edge-tts pillow requests imageio-ffmpeg
+
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            FFMPEG_BIN=$(python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())" 2>/dev/null || true)
+            if [ -n "$FFMPEG_BIN" ] && [ -f "$FFMPEG_BIN" ]; then
+              chmod +x "$FFMPEG_BIN"
+              sudo ln -sf "$FFMPEG_BIN" /usr/local/bin/ffmpeg
+            fi
+          fi
+
+          command -v ffmpeg >/dev/null 2>&1 || { echo "CRITICAL: ffmpeg binary unavailable"; exit 1; }
+          ffmpeg -version | head -n 1
+
+      - name: Brahmastra v3 Self-Heal & Syntax Guard for make_reel.py
+        run: |
+          set -euo pipefail
+          python - << 'EOF'
+          import ast
+          from pathlib import Path
+
+          path = Path("make_reel.py")
+          if not path.exists():
+              raise SystemExit("CRITICAL: make_reel.py missing in repository root.")
+
+          src = path.read_text(encoding="utf-8", errors="ignore")
+          src = src.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+
+          # Fix glued rounded_rectangle calls around line 773-774
+          src = src.replace("width=2) d.rounded_rectangle", "width=2)\n            d.rounded_rectangle")
+          src = src.replace(") d.rounded_rectangle", ")\n            d.rounded_rectangle")
+
+          def get_indent(line: str) -> int:
+              return len(line) - len(line.lstrip(" "))
+
+          def shift_block(lines: list[str], start_idx: int, new_indent: int) -> None:
+              old_indent = get_indent(lines[start_idx])
+              delta = new_indent - old_indent
+              lines[start_idx] = (" " * new_indent) + lines[start_idx].lstrip(" ")
+
+              if lines[start_idx].rstrip().endswith(":"):
+                  for k in range(start_idx + 1, len(lines)):
+                      s = lines[k].strip()
+                      if not s:
+                          continue
+                      cur_ind = get_indent(lines[k])
+                      if cur_ind <= old_indent and not s.startswith("#"):
+                          break
+                      adjusted = max(0, cur_ind + delta)
+                      lines[k] = (" " * adjusted) + lines[k].lstrip(" ")
+
+          def repair_at_line(text: str, lineno: int) -> str:
+              lines = text.split("\n")
+              idx = lineno - 1
+              if not (0 <= idx < len(lines)):
+                  return text
+
+              stripped = lines[idx].lstrip(" ")
+              if not stripped:
+                  return text
+
+              prev_idx = None
+              for j in range(idx - 1, -1, -1):
+                  if lines[j].strip() and not lines[j].strip().startswith("#"):
+                      prev_idx = j
+                      break
+
+              if prev_idx is not None:
+                  prev_line = lines[prev_idx]
+                  prev_ind = get_indent(prev_line)
+                  if stripped.startswith(("elif ", "else:", "except ", "finally:")):
+                      target_ind = prev_ind
+                      for j in range(prev_idx, -1, -1):
+                          s = lines[j].strip()
+                          if s.startswith(("if ", "try:", "for ", "while ")) and s.endswith(":"):
+                              target_ind = get_indent(lines[j])
+                              break
+                      shift_block(lines, idx, target_ind)
+                  elif prev_line.rstrip().endswith(":"):
+                      shift_block(lines, idx, prev_ind + 4)
+                  else:
+                      shift_block(lines, idx, prev_ind)
+
+              return "\n".join(lines)
+
+          err = None
+          seen = set()
+          for _ in range(50):
+              if src in seen:
+                  break
+              seen.add(src)
+              try:
+                  ast.parse(src)
+                  err = None
+                  break
+              except SyntaxError as exc:
+                  err = exc
+                  if exc.lineno:
+                      nxt = repair_at_line(src, exc.lineno)
+                      if nxt != src and nxt not in seen:
+                          src = nxt
+                          continue
+                  break
+
+          path.write_text(src, encoding="utf-8")
+
+          if err is not None:
+              lines = src.splitlines()
+              ln = err.lineno or 0
+              snippet = lines[ln - 1] if 1 <= ln <= len(lines) else ""
+              print(f"SYNTAX_ERROR at line {ln}: {err.msg}")
+              print(f"OFFENDING_LINE {ln}: {snippet}")
+              raise SystemExit(1)
+
+          print("BRAHMASTRA_V3_PASSED: make_reel.py syntax verified.")
+          EOF
+
+      - name: Generate 100-Expert Master Reel
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PYTHONIOENCODING: "utf-8"
+          REEL_WIDTH: "1080"
+          REEL_HEIGHT: "1920"
+          REEL_FPS: "30"
+        run: |
+          set -euo pipefail
+          if [ -z "${GEMINI_API_KEY:-}" ]; then
+            echo "NOTE: GEMINI_API_KEY secret is empty or unset; proceeding if script does not require it."
+          fi
+          START_TS=$(date +%s)
+          python make_reel.py
+          test -s latest_reel.mp4 || { echo "ERROR: latest_reel.mp4 missing or empty."; exit 1; }
+          FILE_TS=$(date -r latest_reel.mp4 +%s)
+          if [ "$FILE_TS" -lt "$((START_TS - 5))" ]; then
+            echo "ERROR: latest_reel.mp4 was not freshly updated during this run."
+            exit 1
+          fi
+          echo "SUCCESS: Fresh latest_reel.mp4 generated cleanly."
+
+      - name: Save Reel & Metadata to GitHub
+        run: |
+          set -euo pipefail
+          git config user.name "AutoReelBot"
+          git config user.email "bot@users.noreply.github.com"
+          git add latest_reel.mp4
+          [ -f reel_history.json ] && git add reel_history.json || true
+          if ! git diff --cached --quiet; then
+            git commit -m "Auto-update daily viral reel [Brahmastra v3]"
+            git fetch origin main
+            git rebase origin/main || { git rebase --abort || true; echo "WARN: Rebase conflict; trying direct push"; }
+            git push origin HEAD:main
+          else
+            echo "No changes to commit."
+          fi
+          
