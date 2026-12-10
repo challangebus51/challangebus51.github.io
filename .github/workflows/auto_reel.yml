@@ -1,0 +1,317 @@
+name: Auto Viral Reel Studio
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: "Reel Engine Mode"
+        type: choice
+        default: "donor"
+        options:
+          - donor
+          - viral
+          - both
+      top_donors:
+        description: "Top Supporters on Leaderboard"
+        type: choice
+        default: "7"
+        options:
+          - "3"
+          - "5"
+          - "7"
+          - "9"
+      voice:
+        description: "Voiceover Artist"
+        type: choice
+        default: "hi-IN-MadhurNeural"
+        options:
+          - hi-IN-MadhurNeural
+          - hi-IN-SwaraNeural
+          - en-IN-PrabhatNeural
+      dry_run:
+        description: "Test only (do not push to GitHub)"
+        type: boolean
+        default: false
+  schedule:
+    - cron: '30 2 * * *' # Daily 8:00 AM IST
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-reel-studio-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-reel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache Pip Packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-reel-v2-${{ runner.os }}-py311
+          restore-keys: |
+            pip-reel-v2-${{ runner.os }}-
+
+      - name: Install System & Python Dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-dejavu-core fonts-liberation
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet numpy edge-tts pillow requests "qrcode[pil]" imageio-ffmpeg
+
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            FFMPEG_BIN=$(python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())" 2>/dev/null || true)
+            if [ -n "$FFMPEG_BIN" ] && [ -f "$FFMPEG_BIN" ]; then
+              chmod +x "$FFMPEG_BIN"
+              sudo ln -sf "$FFMPEG_BIN" /usr/local/bin/ffmpeg
+            fi
+          fi
+          ffmpeg -version | head -n 1
+
+      - name: Preflight Check (Syntax & data.json)
+        id: preflight
+        env:
+          ENGINE_MODE: ${{ inputs.engine || 'donor' }}
+        run: |
+          set -euo pipefail
+          DONOR_SCRIPT=""
+          if [ -f "reel_donor.py" ]; then
+            DONOR_SCRIPT="reel_donor.py"
+          elif [ -f ".github/workflows/reel_donor.py" ]; then
+            DONOR_SCRIPT=".github/workflows/reel_donor.py"
+          fi
+          echo "donor_script=$DONOR_SCRIPT" >> "$GITHUB_OUTPUT"
+
+          if [ "$ENGINE_MODE" = "donor" ] || [ "$ENGINE_MODE" = "both" ]; then
+            [ -n "$DONOR_SCRIPT" ] || { echo "::error::reel_donor.py not found in root or .github/workflows/"; exit 1; }
+            python -m py_compile "$DONOR_SCRIPT"
+            echo "Syntax OK: $DONOR_SCRIPT"
+          fi
+
+          if [ "$ENGINE_MODE" = "viral" ] || [ "$ENGINE_MODE" = "both" ]; then
+            [ -f "make_reel.py" ] || { echo "::error::make_reel.py not found in repo root"; exit 1; }
+            python -m py_compile make_reel.py
+            echo "Syntax OK: make_reel.py"
+          fi
+
+          if [ -f "data.json" ]; then
+            python -c "import json; d=json.load(open('data.json', encoding='utf-8')); assert isinstance(d, dict)"
+            echo "Valid JSON: data.json"
+          else
+            echo "::warning::data.json not found; script defaults will be used."
+          fi
+
+      - name: Render Reel Engine(s)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PYTHONIOENCODING: "utf-8"
+          REEL_WIDTH: "1080"
+          REEL_HEIGHT: "1920"
+          REEL_FPS: "30"
+          REEL_REQUIRE_VOICE: "1"
+          REEL_VOICE: ${{ inputs.voice || 'hi-IN-MadhurNeural' }}
+          REEL_TOP_N: ${{ inputs.top_donors || '7' }}
+          ENGINE_MODE: ${{ inputs.engine || 'donor' }}
+          DONOR_SCRIPT: ${{ steps.preflight.outputs.donor_script }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          run_with_retry() {
+            local max_tries=2
+            local attempt=1
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_tries" ]; then
+                return 1
+              fi
+              echo "::warning::Attempt $attempt failed; retrying in 5s..."
+              sleep 5
+              attempt=$((attempt + 1))
+            done
+          }
+
+          if [ "$ENGINE_MODE" = "donor" ]; then
+            run_with_retry python "$DONOR_SCRIPT" --data data.json --out latest_reel.mp4 --top "$REEL_TOP_N"
+            cp -f latest_reel.mp4 dist/donor_reel.mp4
+
+          elif [ "$ENGINE_MODE" = "viral" ]; then
+            run_with_retry python make_reel.py
+            cp -f latest_reel.mp4 dist/viral_reel.mp4
+
+          elif [ "$ENGINE_MODE" = "both" ]; then
+            echo "=== [1/2] Rendering Viral Engine (make_reel.py) ==="
+            run_with_retry python make_reel.py
+            cp -f latest_reel.mp4 dist/viral_reel.mp4
+
+            echo "=== [2/2] Rendering Donor Studio v5 ($DONOR_SCRIPT) ==="
+            run_with_retry python "$DONOR_SCRIPT" --data data.json --out dist/donor_reel.mp4 --top "$REEL_TOP_N"
+            cp -f dist/donor_reel.mp4 latest_reel.mp4
+          fi
+
+          cp -f latest_reel.mp4 dist/latest_reel.mp4
+          [ -f donor_thumb.jpg ] && cp -f donor_thumb.jpg dist/donor_thumb.jpg || true
+          test -s latest_reel.mp4
+
+      - name: Media Quality Gate & Caption Generator
+        env:
+          ENGINE_MODE: ${{ inputs.engine || 'donor' }}
+        run: |
+          set -euo pipefail
+          python - << 'EOF'
+          import json, os, re, shutil, subprocess
+
+          def clean_num(val, default=0):
+              m = re.search(r"\d[\d,]*(?:\.\d+)?", str(val or ""))
+              return int(float(m.group(0).replace(",", ""))) if m else default
+
+          targets = [f for f in ("dist/latest_reel.mp4", "dist/donor_reel.mp4", "dist/viral_reel.mp4") if os.path.exists(f)]
+          if not targets:
+              raise SystemExit("AUDIT FAILED: No rendered MP4 found.")
+
+          rows = []
+          for path in targets:
+              sz_mb = os.path.getsize(path) / (1024 * 1024)
+              dur, res, vcodec, pix_fmt, acodec = 0.0, "?", "?", "?", "none"
+
+              if shutil.which("ffprobe"):
+                  out = json.loads(subprocess.check_output([
+                      "ffprobe", "-v", "error",
+                      "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,pix_fmt",
+                      "-of", "json", path
+                  ]).decode("utf-8"))
+                  dur = float(out.get("format", {}).get("duration", 0.0))
+                  streams = out.get("streams", [])
+                  vs = next((s for s in streams if s.get("codec_type") == "video"), {})
+                  as_ = next((s for s in streams if s.get("codec_type") == "audio"), {})
+                  res = f"{vs.get('width', '?')}x{vs.get('height', '?')}"
+                  vcodec = vs.get("codec_name", "?")
+                  pix_fmt = vs.get("pix_fmt", "?")
+                  acodec = as_.get("codec_name", "none")
+
+              vol_out = subprocess.run(
+                  ["ffmpeg", "-hide_banner", "-i", path, "-af", "volumedetect", "-f", "null", "-"],
+                  stdout=subprocess.PIPE, stderr=subprocess.PIPE
+              ).stderr.decode("utf-8", "ignore")
+              mv = re.search(r"max_volume:\s*([-\d.]+)\s*dB", vol_out)
+              max_db = float(mv.group(1)) if mv else -99.0
+
+              issues = []
+              if dur < 10.0:
+                  issues.append(f"too short ({dur:.1f}s)")
+              if acodec == "none" or max_db < -40.0:
+                  issues.append(f"silent/missing audio ({max_db:.1f} dB)")
+              if pix_fmt not in ("yuv420p", "?"):
+                  issues.append(f"non-mobile pix_fmt={pix_fmt}")
+              if issues:
+                  raise SystemExit(f"AUDIT FAILED for {path}: {', '.join(issues)}")
+
+              rows.append(
+                  f"| `{os.path.basename(path)}` | {dur:.1f}s | {res} | `{vcodec}/{pix_fmt}` | `{acodec}` ({max_db:.1f} dB) | {sz_mb:.2f} MB |"
+              )
+
+          caption = "Day Update Live! Support & join our live supporter wall. Link in bio! #reels #challenge #support"
+          if os.path.exists("data.json"):
+              try:
+                  d = json.load(open("data.json", encoding="utf-8"))
+                  day = clean_num(d.get("day"), 1)
+                  total_days = clean_num(d.get("total_days"), 30)
+                  col = clean_num(d.get("collected"), 0)
+                  goal = clean_num(d.get("goal"), 30000)
+                  url = str(d.get("url") or "challangebus51.github.io").strip()
+                  donors = d.get("top_20") or d.get("supporters") or d.get("donors") or []
+                  top_line = ""
+                  if donors and isinstance(donors[0], dict):
+                      nm = str(donors[0].get("name") or donors[0].get("handle") or "").lstrip("@").strip()
+                      if nm:
+                          top_line = f"\nTop Supporter #1: {nm}!"
+                  caption = (
+                      f"Day {day}/{total_days} Live Update! Rs {col:,} / Rs {goal:,} raised so far.{top_line}\n"
+                      f"Sirf Rs 1 se apna naam live wall par laao -> {url}\n\n"
+                      f"#Day{day} #30DaysChallenge #LiveUpdate #InstagramReels #Shorts #India"
+                  )
+              except Exception:
+                  pass
+
+          with open("dist/caption.txt", "w", encoding="utf-8") as cf:
+              cf.write(caption + "\n")
+
+          report = "\n".join([
+              f"## Auto Viral Reel Studio — Build Report (`{os.environ.get('ENGINE_MODE', 'donor')}`)",
+              "| File | Duration | Resolution | Video | Audio Peak | Size |",
+              "| :--- | :--- | :--- | :--- | :--- | :--- |",
+              *rows,
+              "",
+              "### Ready-to-Copy Caption",
+              "```text",
+              caption,
+              "```",
+          ]) + "\n"
+          print(report)
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as sf:
+                  sf.write(report)
+          EOF
+
+      - name: Upload Downloadable Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: reel-pack-${{ github.run_number }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Commit & Push Updated Reel
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          set -euo pipefail
+          git config user.name "AutoReelBot"
+          git config user.email "bot@users.noreply.github.com"
+
+          for f in latest_reel.mp4 donor_thumb.jpg donor_state.json reel_history.json data.json; do
+            [ -f "$f" ] && git add "$f" || true
+          done
+
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(reel): update ${{ inputs.engine || 'donor' }} reel (#${{ github.run_number }})"
+            for i in 1 2 3; do
+              if git push origin HEAD:main; then
+                echo "Pushed successfully on attempt $i"
+                exit 0
+              fi
+              echo "::warning::Push conflict on attempt $i; rebasing..."
+              git pull --rebase --autostash origin main || true
+              sleep 3
+            done
+            echo "::error::git push failed after 3 attempts"
+            exit 1
+          else
+            echo "No repository changes to commit."
+          fi
+
+      - name: Failure Diagnostics
+        if: failure()
+        run: |
+          echo "=== Workspace Files ==="
+          ls -lh || true
+          if [ -f "tmp_d_ffmpeg.log" ]; then
+            echo "=== Last 40 lines of FFmpeg Log ==="
+            tail -n 40 tmp_d_ffmpeg.log || true
+          fi
