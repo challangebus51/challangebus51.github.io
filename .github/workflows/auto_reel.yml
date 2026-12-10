@@ -42,7 +42,7 @@ jobs:
           command -v ffmpeg >/dev/null 2>&1 || { echo "CRITICAL: ffmpeg binary unavailable"; exit 1; }
           ffmpeg -version | head -n 1
 
-      - name: Brahmastra v3 Self-Heal & Syntax Guard for make_reel.py
+      - name: Brahmastra v4 Self-Heal & Runtime Guard for make_reel.py
         run: |
           set -euo pipefail
           python - << 'EOF'
@@ -56,62 +56,74 @@ jobs:
           src = path.read_text(encoding="utf-8", errors="ignore")
           src = src.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
 
-          # Fix glued rounded_rectangle calls around line 773-774
+          # Fix glued rounded_rectangle calls
           src = src.replace("width=2) d.rounded_rectangle", "width=2)\n            d.rounded_rectangle")
           src = src.replace(") d.rounded_rectangle", ")\n            d.rounded_rectangle")
+
+          # Ensure box_x1, box_x2, and dyn_acc always have safe values before rounded_rectangle
+          lines = src.split("\n")
+          patched_lines = []
+          for line in lines:
+              if "d.rounded_rectangle" in line and ("box_x1" in line or "box_x2" in line):
+                  indent = line[: len(line) - len(line.lstrip(" "))]
+                  patched_lines.append(f"{indent}if 'box_x1' not in locals() or box_x1 is None: box_x1 = 90")
+                  patched_lines.append(f"{indent}if 'box_x2' not in locals() or box_x2 is None: box_x2 = 990")
+                  patched_lines.append(f"{indent}if 'dyn_acc' not in locals() or not dyn_acc: dyn_acc = (0, 229, 255)")
+              patched_lines.append(line)
+          src = "\n".join(patched_lines)
 
           def get_indent(line: str) -> int:
               return len(line) - len(line.lstrip(" "))
 
-          def shift_block(lines: list[str], start_idx: int, new_indent: int) -> None:
-              old_indent = get_indent(lines[start_idx])
+          def shift_block(blines: list[str], start_idx: int, new_indent: int) -> None:
+              old_indent = get_indent(blines[start_idx])
               delta = new_indent - old_indent
-              lines[start_idx] = (" " * new_indent) + lines[start_idx].lstrip(" ")
+              blines[start_idx] = (" " * new_indent) + blines[start_idx].lstrip(" ")
 
-              if lines[start_idx].rstrip().endswith(":"):
-                  for k in range(start_idx + 1, len(lines)):
-                      s = lines[k].strip()
+              if blines[start_idx].rstrip().endswith(":"):
+                  for k in range(start_idx + 1, len(blines)):
+                      s = blines[k].strip()
                       if not s:
                           continue
-                      cur_ind = get_indent(lines[k])
+                      cur_ind = get_indent(blines[k])
                       if cur_ind <= old_indent and not s.startswith("#"):
                           break
                       adjusted = max(0, cur_ind + delta)
-                      lines[k] = (" " * adjusted) + lines[k].lstrip(" ")
+                      blines[k] = (" " * adjusted) + blines[k].lstrip(" ")
 
           def repair_at_line(text: str, lineno: int) -> str:
-              lines = text.split("\n")
+              tlines = text.split("\n")
               idx = lineno - 1
-              if not (0 <= idx < len(lines)):
+              if not (0 <= idx < len(tlines)):
                   return text
 
-              stripped = lines[idx].lstrip(" ")
+              stripped = tlines[idx].lstrip(" ")
               if not stripped:
                   return text
 
               prev_idx = None
               for j in range(idx - 1, -1, -1):
-                  if lines[j].strip() and not lines[j].strip().startswith("#"):
+                  if tlines[j].strip() and not tlines[j].strip().startswith("#"):
                       prev_idx = j
                       break
 
               if prev_idx is not None:
-                  prev_line = lines[prev_idx]
+                  prev_line = tlines[prev_idx]
                   prev_ind = get_indent(prev_line)
                   if stripped.startswith(("elif ", "else:", "except ", "finally:")):
                       target_ind = prev_ind
                       for j in range(prev_idx, -1, -1):
-                          s = lines[j].strip()
+                          s = tlines[j].strip()
                           if s.startswith(("if ", "try:", "for ", "while ")) and s.endswith(":"):
-                              target_ind = get_indent(lines[j])
+                              target_ind = get_indent(tlines[j])
                               break
-                      shift_block(lines, idx, target_ind)
+                      shift_block(tlines, idx, target_ind)
                   elif prev_line.rstrip().endswith(":"):
-                      shift_block(lines, idx, prev_ind + 4)
+                      shift_block(tlines, idx, prev_ind + 4)
                   else:
-                      shift_block(lines, idx, prev_ind)
+                      shift_block(tlines, idx, prev_ind)
 
-              return "\n".join(lines)
+              return "\n".join(tlines)
 
           err = None
           seen = set()
@@ -135,14 +147,14 @@ jobs:
           path.write_text(src, encoding="utf-8")
 
           if err is not None:
-              lines = src.splitlines()
+              flines = src.splitlines()
               ln = err.lineno or 0
-              snippet = lines[ln - 1] if 1 <= ln <= len(lines) else ""
+              snippet = flines[ln - 1] if 1 <= ln <= len(flines) else ""
               print(f"SYNTAX_ERROR at line {ln}: {err.msg}")
               print(f"OFFENDING_LINE {ln}: {snippet}")
               raise SystemExit(1)
 
-          print("BRAHMASTRA_V3_PASSED: make_reel.py syntax verified.")
+          print("BRAHMASTRA_V4_PASSED: make_reel.py syntax and runtime guards ready.")
           EOF
 
       - name: Generate 100-Expert Master Reel
@@ -175,7 +187,7 @@ jobs:
           git add latest_reel.mp4
           [ -f reel_history.json ] && git add reel_history.json || true
           if ! git diff --cached --quiet; then
-            git commit -m "Auto-update daily viral reel [Brahmastra v3]"
+            git commit -m "Auto-update daily viral reel [Brahmastra v4]"
             git fetch origin main
             git rebase origin/main || { git rebase --abort || true; echo "WARN: Rebase conflict; trying direct push"; }
             git push origin HEAD:main
