@@ -199,7 +199,7 @@ fetch('data.json?v='+Date.now()).then(r=>r.json()).then(d=>{
   const lg=document.getElementById('logList');(d.daily_logs||[]).forEach(l=>{lg.innerHTML+=`<div class="row" style="display:block"><b style="color:#00f5d4">Day ${l.day}:</b> <span style="color:#cbd5e1">${esc(l.text)}</span></div>`})
 }).catch(()=>{});
 </script>
-<script>
+<script type="text/plain">
 (function () {
   "use strict";
   if (window.__CB_V8_LOADED) return;
@@ -1338,5 +1338,7 @@ fetch('data.json?v='+Date.now()).then(r=>r.json()).then(d=>{
   });
 })();
 </script>
+<script src="upgrade.js?v=10"></script>
 </body>
 </html>
+
