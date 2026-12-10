@@ -770,8 +770,7 @@ def render_take(s, scenes, words, bounds, mouth, audio_wav, beat_hz, theme, out_
                 line_w = sum(ww) + 26 * max(0, len(active_chk) - 1)
                 box_x1 = max(48, (W - line_w) // 2 - 38)
                 box_x2 = min(W - 48, (W + line_w) // 2 + 38)
-                d.rounded_rectangle([box_x1, 1273, box_x2, 1412], radius=28, fill=(8, 13, 24, 236), outline=(dyn_acc[0], dyn_acc[1], dyn_acc[2], 135), width=2)
-  d.rounded_rectangle([box_x1, 1273, box_x2, 1412], radius=28, fill=(8, 13, 24, 236), outline=(dyn_acc[0], dyn_acc[1], dyn_acc[2], 135), width=2)
+                d.rounded_rectangle([box_x1, 1273, box_x2, 1412], radius=28, fill=(8, 13, 24, 236), outline=(dyn_acc[0], dyn_acc[1], dyn_acc[2], 135), width=2) d.rounded_rectangle([box_x1, 1273, box_x2, 1412], radius=28, fill=(8, 13, 24, 236), outline=(dyn_acc[0], dyn_acc[1], dyn_acc[2], 135), width=2)
                 cur_x = (W - line_w) // 2
                 for j, x in enumerate(active_chk):
                     txt_u = clean_display_text(x["w"]).upper()
