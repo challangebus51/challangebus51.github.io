@@ -1338,7 +1338,9 @@ fetch('data.json?v='+Date.now()).then(r=>r.json()).then(d=>{
   });
 })();
 </script>
-<script src="upgrade.js?v=10"></script>
-</body>
+<script>window.onerror=function(m,u,l){var d=document.createElement("div");d.style.cssText="position:fixed;top:0;left:0;right:0;background:#dc2626;color:#fff;padding:12px;font-size:13px;font-weight:700;z-index:99999;";d.textContent="JS ERROR: "+m+" (Line "+l+")";document.body.appendChild(d);};</script>
+<script src="upgrade.js?v=11" onerror="alert('upgrade.js load nahi hua!')"></script>
+  </body>
 </html>
+
 
